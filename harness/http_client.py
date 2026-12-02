@@ -8,19 +8,41 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from .models import RawHttpCall
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 HTTP_TIMEOUT_SEC = 60
+
+_SESSIONS: dict[str, requests.Session] = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def session_for(url: str) -> requests.Session:
+    """The kept-open session for the URL's host. Its first use opens the connection with an untimed HEAD request,
+    so a timed call pays no DNS, TCP or TLS setup."""
+    parts = urllib.parse.urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(origin)
+        if session is None:
+            session = requests.Session()
+            try:
+                session.head(origin, timeout=10, allow_redirects=False)
+            except requests.RequestException:
+                pass
+            _SESSIONS[origin] = session
+    return session
+
 
 # Headers that carry secrets — normalized to lowercase for case-insensitive
 # matching. Anything matched here is redacted before the raw artifact lands
@@ -149,8 +171,8 @@ def http_request(
     body_encoding: str = "json",
     timeout: int = HTTP_TIMEOUT_SEC,
 ) -> tuple[int, Any, int]:
-    """Returns (status, json_or_text, elapsed_ms). Raises on network errors
-    so callers can decide whether to retry.
+    """Returns (status, json_or_text, elapsed_ms). Raises on network errors (requests' exceptions, which are
+    OSErrors) so callers can decide whether to retry. The call goes over the host's kept-open session.
 
     When a `capture_http_calls()` context is active, every call here is
     also appended to the active trace buffer as a fully redacted
@@ -167,7 +189,7 @@ def http_request(
             hdrs.setdefault("Content-Type", "application/json")
     hdrs.setdefault("Accept", "application/json")
     # Several vendors (Ocean, Lusha) sit behind Cloudflare and return a 403
-    # "Error 1010: Access denied" for the default Python urllib UA. A
+    # "Error 1010: Access denied" for a default Python client UA. A
     # mainstream desktop UA passes their bot filters reliably and is also
     # the right thing to do for any benchmark talking to public APIs.
     hdrs.setdefault(
@@ -175,29 +197,17 @@ def http_request(
         "openbenchmarks-lookalikes/0.1 (+https://openbenchmarks.com/lookalikes)",
     )
 
-    req = urllib.request.Request(url=url, data=data, method=method.upper(), headers=hdrs)
+    session = session_for(url)
     start = time.monotonic()
-    status: int
+    response = session.request(method.upper(), url, data=data, headers=hdrs, timeout=timeout)
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    response_text = response.content.decode("utf-8", errors="replace")
     parsed: Any
-    response_text = ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            response_text = raw.decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(response_text)
-            except json.JSONDecodeError:
-                parsed = response_text
-            status = resp.status
-    except urllib.error.HTTPError as e:
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        response_text = e.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(response_text)
-        except json.JSONDecodeError:
-            parsed = response_text
-        status = e.code
+        parsed = json.loads(response_text)
+    except json.JSONDecodeError:
+        parsed = response_text
+    status = response.status_code
 
     trace = _HTTP_TRACE.get()
     if trace is not None:
