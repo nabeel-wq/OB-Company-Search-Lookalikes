@@ -191,7 +191,7 @@ def endpoint_url(v: "ModelVendor") -> str:
 
 MODEL_VENDORS = (
     ModelVendor("model-only-gpt-5.6-sol", "GPT-5.6 Sol (model only)", "gpt-5.6-sol", "openai",
-                AZURE_NEXTGEN_SENTINEL + "/chat/completions", AZURE_NEXTGEN_KEY_ENV, usd_per_m=(4.00, 20.00)),
+                AZURE_NEXTGEN_SENTINEL + "/chat/completions", AZURE_NEXTGEN_KEY_ENV, usd_per_m=(5.00, 30.00)),
     ModelVendor("model-only-claude-opus-5-5", "Claude Opus 5.5 (model only)", "claude-opus-5-5", "anthropic",
                 "https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", describe_concurrency=32),
     # Kimi K3 spends most of its budget reasoning (about 25k tokens before the list), so 32k
