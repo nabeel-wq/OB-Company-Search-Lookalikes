@@ -118,3 +118,32 @@ def test_one_shared_seed_is_never_distinguishable() -> None:
     top = snap["leaderboard"][0]
     assert top["distinguishable_from_next"] is False
     assert snap["leaderboard"][1]["tie_group"] == top["tie_group"]
+
+
+def test_reversed_gap_on_shared_seeds_is_a_tie_not_a_separation() -> None:
+    """A ranks above B on its own seeds, but B errored on A's best seeds and beats A by 15 on
+    every seed they share. The board must not call A clearly better."""
+    a = [90.0, 85.0, 88.0, 92.0, 87.0, 40.0, 42.0, 38.0, 41.0, 39.0]
+    cells = [_scored(f"s{i}", "a", p) for i, p in enumerate(a)]
+    cells += [_scored(f"s{i}", "b", a[i] + 15) for i in range(5, 10)]
+    snap = {"seeds": [{}] * 10, "seed_vendors": cells, "leaderboard": []}
+    recompute_leaderboard(snap, 100, n_resamples=200)
+    top, second = snap["leaderboard"]
+    assert (top["provider_slug"], second["provider_slug"]) == ("a", "b")   # rank order unchanged
+    assert top["gap_to_next_ci_high"] < 0
+    assert top["distinguishable_from_next"] is False
+    assert top["gap_reversed_on_shared"] is True
+    assert top["tie_group"] == second["tie_group"]
+    assert top["rank_range"] == second["rank_range"] == [1, 2]
+
+
+def test_too_few_shared_seeds_is_never_distinguishable() -> None:
+    """Four shared seeds, A wins by 20 on each: a zero-width interval, but below the minimum."""
+    cells = [_scored(f"s{i}", "a", p + 20) for i, p in enumerate(_NOISY[:4])]
+    cells += [_scored(f"s{i}", "b", p) for i, p in enumerate(_NOISY[:4])]
+    snap = {"seeds": [{}] * 4, "seed_vendors": cells, "leaderboard": []}
+    recompute_leaderboard(snap, 100, n_resamples=200)
+    top = snap["leaderboard"][0]
+    assert top["gap_to_next_ci_low"] == 20.0
+    assert top["distinguishable_from_next"] is False
+    assert top["gap_reversed_on_shared"] is False

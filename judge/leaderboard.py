@@ -15,6 +15,9 @@ PRECISION_CUTOFFS = (10, 25, 100)
 BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 0
 CI_LEVEL = 95.0
+# Fewer shared seeds than this and a gap is never called distinguishable: with a handful of
+# seeds a consistent small win gives a near-zero-width interval.
+MIN_SHARED_SEEDS = 5
 
 # --------------------------------------------------------------------------- #
 # Failed cells                                                                #
@@ -76,7 +79,7 @@ def cell_failure_kind(cell: dict[str, Any]) -> str | None:
     return cell.get("failure_kind") or failure_kind(cell.get("error"))
 
 
-def _nearest_rank(sorted_values: list[int], q: float) -> int | None:
+def _nearest_rank(sorted_values: list[Any], q: float) -> Any:
     """Nearest-rank percentile of an ascending list, q in (0, 100]."""
     if not sorted_values:
         return None
@@ -91,6 +94,12 @@ def _nearest_rank(sorted_values: list[int], q: float) -> int | None:
 # rows gets a paired bootstrap over the seeds both tools were scored on. Rows
 # whose gap is not distinguishable share a tie group. Intervals from a handful
 # of seeds are too narrow; read them as a floor on the uncertainty.
+#
+# Rank comes from each tool's own seeds, the gap from the seeds both share, and
+# the two differ when a tool has error cells. So a row can rank higher while
+# losing on the shared seeds. Only a gap that favours the higher row separates
+# the two; a gap that clearly favours the lower row is flagged
+# (`gap_reversed_on_shared`) and the rows stay tied.
 
 def seed_scores_at_k(cells: list[dict[str, Any]], k: int) -> dict[str, float]:
     """Per-seed Precision@K behind `avg_precision_at_k`: judged cells scored at K,
@@ -110,11 +119,6 @@ def seed_scores_at_k(cells: list[dict[str, Any]], k: int) -> dict[str, float]:
     return scores
 
 
-def _percentile(sorted_values: list[float], q: float) -> float:
-    """Nearest-rank percentile of an ascending list, q in [0, 100]."""
-    return sorted_values[min(len(sorted_values) - 1, max(0, math.ceil(q / 100 * len(sorted_values)) - 1))]
-
-
 def bootstrap_mean_ci(
     values: list[float], *, n_resamples: int, rng: random.Random, level: float = CI_LEVEL,
 ) -> tuple[float, float] | None:
@@ -124,7 +128,7 @@ def bootstrap_mean_ci(
         return None
     means = sorted(sum(rng.choices(values, k=n)) / n for _ in range(n_resamples))
     tail = (100.0 - level) / 2
-    return _percentile(means, tail), _percentile(means, 100.0 - tail)
+    return _nearest_rank(means, tail), _nearest_rank(means, 100.0 - tail)
 
 
 def _attach_uncertainty(
@@ -147,6 +151,7 @@ def _attach_uncertainty(
         row["gap_to_next_ci_low"] = row["gap_to_next_ci_high"] = None
         row["seeds_shared_with_next"] = None
         row["distinguishable_from_next"] = None
+        row["gap_reversed_on_shared"] = None
         if nxt is not None:
             a, b = scores[row["provider_slug"]], scores[nxt["provider_slug"]]
             shared = sorted(a.keys() & b.keys())
@@ -155,13 +160,16 @@ def _attach_uncertainty(
                 [a[s] - b[s] for s in shared], n_resamples=n_resamples,
                 rng=random.Random(f"{seed}:{row['provider_slug']}:{nxt['provider_slug']}"),
             )
+            enough = len(shared) >= MIN_SHARED_SEEDS
             if ci:
-                row["gap_to_next_ci_low"] = round(ci[0], 2)
-                row["gap_to_next_ci_high"] = round(ci[1], 2)
-                # Needs at least two shared seeds; one seed always gives a zero-width interval.
-                row["distinguishable_from_next"] = len(shared) >= 2 and (ci[0] > 0 or ci[1] < 0)
+                lo, hi = ci
+                row["gap_to_next_ci_low"] = round(lo, 2)
+                row["gap_to_next_ci_high"] = round(hi, 2)
+                row["distinguishable_from_next"] = enough and lo > 0
+                row["gap_reversed_on_shared"] = enough and hi < 0
             else:
                 row["distinguishable_from_next"] = False
+                row["gap_reversed_on_shared"] = False
         if i == 0 or ranked[i - 1]["distinguishable_from_next"]:
             group += 1
         row["tie_group"] = group
@@ -175,6 +183,7 @@ def _attach_uncertainty(
             row["gap_to_next_ci_low"] = row["gap_to_next_ci_high"] = None
             row["seeds_shared_with_next"] = None
             row["distinguishable_from_next"] = None
+            row["gap_reversed_on_shared"] = None
             row["tie_group"] = None
             row["rank_range"] = None
 
